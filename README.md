@@ -21,6 +21,8 @@
 | --- | --- |
 | `SKILL.md` | Agent Skills 技能本体 |
 | `prompt.txt` | 可复制到任意聊天 AI 的提示词 |
+| `references/case-studies.md` | 来源案例与本机复核记录：为什么值得做 + 量级参考 |
+| `references/snippets.md` | 即用 bpy 代码片段与 Blender 5.2.5 实测陷阱清单 |
 | `scripts/validate_package.py` | 不依赖第三方库的基础包校验脚本 |
 | `LICENSE` | MIT 许可证 |
 | `CONTRIBUTING.md` | 贡献和验证要求 |
@@ -43,6 +45,8 @@
 场景 Render Settings 和 Compositor Output File 的输出能力分别验证。EXR 需要读取真实通道清单。动画预算优先使用目标分辨率的连续帧，低分辨率测量必须说明校准依据和不确定性。
 
 每轮试验使用隔离目录。失败、调试和废弃文件不能混入交付 manifest。
+
+参考资料分开标注证据：`references/case-studies.md` 的来源数字是作者实测、未在技能环境复现，只作量级参考；本机复核记录绑定 Blender 5.2.5 LTS。`references/snippets.md` 的片段按已实测 / 旧版写法 / 结构示例分级，执行前仍须按当前版本内省。
 
 ## 本地校验
 
