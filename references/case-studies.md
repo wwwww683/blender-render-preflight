@@ -29,7 +29,9 @@
 
 **为什么值得**：参数取舍要用同帧多套参数的实测数据说话（耗时、画质、显存一起交给用户），「多花两分钟换这点细节值不值」由用户判断。动画预算必须连续试渲一小段，区分预热帧和稳定帧。
 
-**本机复核（已回读）**：Cycles 属性齐全——`samples`（默认 4096）、`use_adaptive_sampling`（默认 True）、`adaptive_threshold`（默认 0.01）、`use_denoising`、`denoiser`（OPENIMAGEDENOISE）、`max_bounces`（默认 12）、`device`。降噪 A/B 结构已跑通（同区域开关降噪各渲一张并计时）；测试场景极小，耗时数字不构成预算依据。
+**本机复核（已回读 + 已渲染 + 已读取验证）**：Cycles 属性齐全——`samples`（默认 4096）、`use_adaptive_sampling`（默认 True）、`adaptive_threshold`（默认 0.01）、`use_denoising`、`denoiser`（OPENIMAGEDENOISE）、`max_bounces`（默认 12）、`device`。降噪 A/B 结构已跑通（同区域开关降噪各渲一张并计时）；测试场景极小，耗时数字不构成预算依据。
+
+动画预算逐帧测量已在本机跑通，并暴露过一个真实缺陷：原示例循环里不改 `render.filepath`，连渲 3 帧后目录里 0 个帧文件，只剩最后一帧，还把上一步的 `denoise_True.png` 覆盖掉（哈希被改写）。原因是 `write_still=True` 原样使用输出路径，既不补帧号也不替换 `####`（实测落盘字面量 `frame_####.png`），而 `animation=True` 才会按前缀自动编号。修复后每帧写 `frame_%04d.png` 到独立目录，得到 4 个互不相同的帧文件，预置对照图哈希不变，输出路径/格式/降噪开关/分辨率百分比/当前帧全部回读复原，模拟中途抛异常时 `finally` 仍完成恢复。详见 snippets.md 模块 2。
 
 ## 案例 3：局部试渲（模块 3）
 
@@ -84,7 +86,9 @@
 
 **为什么值得**：一套节点搭好，几百帧动画复用。通道清单要在渲染前就想好（案例 4c），合成阶段才有原料。要求非破坏性：可独立调整、可随时还原、可绕过。
 
-**本机复核（已回读）**：5.x 合成器入口为 `bpy.data.node_groups.new(name, "CompositorNodeTree")` + `scene.compositing_node_group`；`Scene.node_tree` 已移除，`use_nodes` 触发弃用警告（预计 6.0 移除）。试验后 `compositing_node_group=None` + 删除临时节点树 + 引擎还原全部成功。辉光/调色节点链未在本机执行（未执行），snippets.md 中给出结构示例并如实标注。
+**本机复核（已回读 + 已渲染 + 已读取验证）**：5.x 合成器入口为 `bpy.data.node_groups.new(name, "CompositorNodeTree")` + `scene.compositing_node_group`；`Scene.node_tree` 已移除，`use_nodes` 触发弃用警告（预计 6.0 移除）。试验后 `compositing_node_group=None` + 删除临时节点树 + 引擎还原全部成功。
+
+效果节点链也已在本机执行：`CompositorNodeComposite` 在 5.2.5 报 `Node type CompositorNodeComposite undefined`，改用 `tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")` + `NodeGroupOutput` 后跑通。旁路直连、插入 `CompositorNodeExposure`、再插入 `CompositorNodeGlare` 三次渲染的输出哈希互不相同，证明效果真的进了输出。`CompositorNodeGlare` 的 `glare_type`/`quality`/`threshold`/`size` 属性已全部不存在，参数改在输入插槽上设置。详见 snippets.md 模块 5。
 
 ## 附录：原始文章提示词（历史参考）
 

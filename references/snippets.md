@@ -12,6 +12,8 @@
 - 所有赋值走 `try_set`：试赋值 → 异常捕获 → 回读。浮点属性按 float32 存储，回读比较要带容差，否则 `0.1` 会被误判为 MISMATCH（实测 `0.1 -> 0.10000000149011612`）。
 - 试验输出进独立目录，开始前清空旧文件（注意：失败的路径拼接可能留下**同名目录**，清理时要一并处理）。
 - 片段只改渲染设置与合成流程，不擅自改构图、模型、灯光、材质外观；结束恢复原值。
+- **循环渲染必须每轮写唯一文件名**（帧号或候选名）。`write_still=True` 原样使用 `filepath`，既不补帧号也不替换 `####` 占位符；复用同一路径会只剩最后一帧，还会覆盖上一步的对照图。
+- 所有临时改动用 `try/finally` 恢复，异常路径也要回滚，恢复后回读确认。灯光组、通道开关、节点组属于场景持久改动，同样要回滚。
 
 ## 0. 通用工具 ✅
 
@@ -75,23 +77,25 @@ ds = sc.view_settings
 print("VT_NOW", ds.view_transform, "LOOK_NOW", ds.look)   # 实测静态枚举=['NONE']，当前值 AgX
 enum_leak(ds, "view_transform")                            # 拿真实全集
 
-orig_vt, orig_look = ds.view_transform, ds.look
+orig_vt, orig_look, orig_path = ds.view_transform, ds.look, sc.render.filepath
 candidates = ["Standard", "Khronos PBR Neutral", "AgX", "Filmic", "Filmic Log", "False Color", "Raw"]
 ok = [vt for vt in candidates if try_set(ds, "view_transform", vt)]
 
 # 同一场景、同一帧、同一份渲染数据，每种变换各出一张对照图
-for vt in ok:
-    ds.view_transform = vt
-    ds.look = "None"
-    sc.render.filepath = OUT + "/cm_" + vt.replace(" ", "_") + ".png"
-    bpy.ops.render.render(write_still=True)
-
-ds.view_transform, ds.look = orig_vt, orig_look            # 恢复
+try:
+    for vt in ok:
+        ds.view_transform = vt
+        ds.look = "None"
+        sc.render.filepath = OUT + "/cm_" + vt.replace(" ", "_") + ".png"   # 每种变换唯一文件名
+        bpy.ops.render.render(write_still=True)
+finally:
+    ds.view_transform, ds.look = orig_vt, orig_look        # 恢复（异常路径也恢复）
+    sc.render.filepath = orig_path
 ```
 
 实测：7 种变换全部试赋值成功并各落盘一张 PNG。Look 要用全名（`AgX - Medium High Contrast`，不是 `Medium High Contrast`）。对照图交给用户挑，或让 Agent 读高光区两个像素的 RGB 验证裁剪差异（案例 1）。
 
-## 2. 质量与效率：参数内省 + 同条件 A/B ✅（属性）/ ◇（计时预算）
+## 2. 质量与效率：参数内省 + 同条件 A/B + 动画预算 ✅
 
 ```python
 sc = bpy.context.scene
@@ -102,27 +106,61 @@ for attr in ("samples", "use_adaptive_sampling", "adaptive_threshold",
     print("CYC", attr, getattr(cy, attr, None))  # 实测默认: 4096 / True / 0.01 / True / OPENIMAGEDENOISE / 12 / CPU
 
 # 降噪 A/B：同机位同区域同采样，只切降噪开关（实测结构跑通）
+# 临时改动必须 try/finally 恢复，否则 use_denoising 和 filepath 会泄漏到后面的片段
 import time
-for flag in (False, True):
-    cy.use_denoising = flag
-    sc.render.filepath = OUT + "/denoise_" + str(flag) + ".png"
-    t0 = time.perf_counter()
-    bpy.ops.render.render(write_still=True)
-    print("DENOISE_AB", flag, round(time.perf_counter() - t0, 3), "s")
+orig_denoise, orig_path = cy.use_denoising, sc.render.filepath
+try:
+    for flag in (False, True):
+        cy.use_denoising = flag
+        sc.render.filepath = OUT + "/denoise_" + str(flag) + ".png"   # 每个候选唯一文件名
+        t0 = time.perf_counter()
+        bpy.ops.render.render(write_still=True)
+        print("DENOISE_AB", flag, round(time.perf_counter() - t0, 3), "s")
+finally:
+    cy.use_denoising = orig_denoise
+    sc.render.filepath = orig_path
 ```
 
-◇ 动画预算骨架（未本机执行；数字必须来自当前场景连续帧，见案例 2）：
+动画预算（本机跑通；数字必须来自当前场景连续帧，见案例 2）：
 
 ```python
-# 先暖机一帧丢弃，再连续渲 N 帧统计稳定均值；首帧含着色器编译/缓存预热，不能外推
+import os, time
+# 逐帧渲染必须每帧写唯一文件名：write_still=True 原样使用 filepath，
+# 不自动补帧号，也不替换 #### 占位符（实测生成字面量 frame_####.png）。
+# 复用同一路径只会剩最后一帧，还会覆盖上一步的降噪对照图。
+orig = {"filepath": sc.render.filepath,
+        "file_format": sc.render.image_settings.file_format,
+        "use_denoising": sc.cycles.use_denoising,
+        "frame_current": sc.frame_current,
+        "resolution_percentage": sc.render.resolution_percentage}
+anim_dir = OUT + "/anim_budget"        # 预算帧单独目录，不与对照图混放
+os.makedirs(anim_dir, exist_ok=True)
+start, n = sc.frame_start, 3           # 1 帧暖机 + n 帧稳定；正式预算按场景加长
 times = []
-for f in range(start, start + n):
-    sc.frame_set(f)
-    t0 = time.perf_counter()
-    bpy.ops.render.render(write_still=True)
-    times.append(time.perf_counter() - t0)
-print("FIRST", times[0], "STABLE_MEAN", sum(times[1:]) / max(1, len(times) - 1))
+try:
+    for f in range(start, start + n + 1):        # 多渲一帧作暖机，统计时丢弃
+        sc.frame_set(f)
+        sc.render.filepath = "%s/frame_%04d.png" % (anim_dir, f)   # Python 侧格式化帧号
+        t0 = time.perf_counter()
+        bpy.ops.render.render(write_still=True)
+        times.append(time.perf_counter() - t0)
+finally:
+    sc.render.filepath = orig["filepath"]
+    sc.render.image_settings.file_format = orig["file_format"]
+    sc.cycles.use_denoising = orig["use_denoising"]
+    sc.render.resolution_percentage = orig["resolution_percentage"]
+    sc.frame_set(orig["frame_current"])
+
+stable = times[1:]                   # 首帧含着色器编译/缓存预热，不能外推
+print("WARMUP", round(times[0], 3), "STABLE_MEAN", round(sum(stable) / len(stable), 3))
+got = sorted(os.listdir(anim_dir))
+print("FRAME_FILES", len(got), got)
+assert len(got) == n + 1, "帧序列数量不符：可能发生覆盖"   # 覆盖在这里暴露，而不是交付后
 ```
+
+实测（5.2.5，64×48，Cycles 4 采样，立方体旋转关键帧）：修复前连渲 3 帧得到 0 个帧文件，`denoise_True.png` 哈希被改写；修复后得到 4 个互不相同的帧文件，预置对照图哈希不变，`filepath` / `file_format` / `use_denoising` / `frame_current` / `resolution_percentage` 全部回读复原，模拟中途抛异常时 `finally` 仍完成恢复。
+
+编号行为对照（实测）：`bpy.ops.render.render(animation=True)` 会按 `filepath` 前缀自动补帧号（`frame_0001`…）；`write_still=True` 不会，`####` 保持字面量。要逐帧控参数就用 Python 格式化帧号，要整段交给 Blender 就用 `animation=True`。
 
 计时注意：记录是否含写盘/合成；基线与候选交叉顺序重复；低分辨率测量必须标缩放比例和不确定性。EEVEE/Workbench 只调当前版本真实存在的采样/阴影/反射/体积/简化属性，先内省再赋值。
 
@@ -131,23 +169,24 @@ print("FIRST", times[0], "STABLE_MEAN", sum(times[1:]) / max(1, len(times) - 1))
 ```python
 r = sc.render
 orig = (r.use_border, r.use_crop_to_border,
-        r.border_min_x, r.border_max_x, r.border_min_y, r.border_max_y)
-try_set(r, "use_border", True)
-try_set(r, "border_min_x", 0.25); try_set(r, "border_max_x", 0.75)   # 归一化 0–1
-try_set(r, "border_min_y", 0.25); try_set(r, "border_max_y", 0.75)
+        r.border_min_x, r.border_max_x, r.border_min_y, r.border_max_y, r.filepath)
+try:
+    try_set(r, "use_border", True)
+    try_set(r, "border_min_x", 0.25); try_set(r, "border_max_x", 0.75)   # 归一化 0–1
+    try_set(r, "border_min_y", 0.25); try_set(r, "border_max_y", 0.75)
 
-try_set(r, "use_crop_to_border", False)      # 完整画布，区域外黑边
-r.filepath = OUT + "/border_full.png"
-bpy.ops.render.render(write_still=True)
-print("FULL_SIZE", png_size(OUT + "/border_full.png"))    # 实测 160×120 不变
+    try_set(r, "use_crop_to_border", False)      # 完整画布，区域外黑边
+    r.filepath = OUT + "/border_full.png"
+    bpy.ops.render.render(write_still=True)
+    print("FULL_SIZE", png_size(OUT + "/border_full.png"))    # 实测 160×120 不变
 
-try_set(r, "use_crop_to_border", True)       # 输出尺寸真的变小
-r.filepath = OUT + "/border_crop.png"
-bpy.ops.render.render(write_still=True)
-print("CROP_SIZE", png_size(OUT + "/border_crop.png"))    # 实测 80×60
-
-(r.use_border, r.use_crop_to_border,
- r.border_min_x, r.border_max_x, r.border_min_y, r.border_max_y) = orig   # 恢复
+    try_set(r, "use_crop_to_border", True)       # 输出尺寸真的变小
+    r.filepath = OUT + "/border_crop.png"
+    bpy.ops.render.render(write_still=True)
+    print("CROP_SIZE", png_size(OUT + "/border_crop.png"))    # 实测 80×60
+finally:
+    (r.use_border, r.use_crop_to_border, r.border_min_x, r.border_max_x,
+     r.border_min_y, r.border_max_y, r.filepath) = orig   # 恢复，含输出路径
 ```
 
 按最终输出分辨率设 `resolution_x/y` 后再框区域，才是「最终像素尺度」的局部检查（案例 3：8K 画幅下头纱 34s/宝石 18s/面部 113s，来源数字未复现）。动画至少查首段/稳定段/复杂段代表帧；局部结果不能代替全帧运动稳定性。
@@ -163,61 +202,100 @@ OUT = "D:/preflight_test"          # 换成你的隔离目录
 os.makedirs(OUT, exist_ok=True)
 sc = bpy.context.scene
 vl = bpy.context.view_layer
-orig_engine = sc.render.engine
+r = sc.render
+PASS_FLAGS = ("use_pass_cryptomatte_object", "use_pass_cryptomatte_material",
+              "use_pass_mist", "use_pass_normal", "use_pass_z")
 
-# --- 引擎与质量（测试用小值；正式值由模块 2 的 A/B 决定）---
-try_set(sc.render, "engine", "CYCLES")
-sc.cycles.samples = 16
-sc.cycles.use_denoising = False
-sc.render.resolution_x, sc.render.resolution_y = 160, 120
-sc.render.resolution_percentage = 100
+# --- 先存下所有会被改动的状态：通道开关、灯光组、Mist 都是场景持久改动 ---
+orig = {
+    "engine": r.engine, "filepath": r.filepath,
+    "file_format": r.image_settings.file_format,
+    "res": (r.resolution_x, r.resolution_y, r.resolution_percentage),
+    "samples": sc.cycles.samples, "denoise": sc.cycles.use_denoising,
+    "use_comp": r.use_compositing,
+    "group": getattr(sc, "compositing_node_group", None),
+    "passes": {p: getattr(vl, p) for p in PASS_FLAGS},
+    "lightgroups": [g.name for g in vl.lightgroups],
+    "obj_lg": {o.name: o.lightgroup for o in sc.objects if o.type == "LIGHT"},
+    "mist": (sc.world.mist_settings.start, sc.world.mist_settings.depth) if sc.world else None,
+}
+tree = None
+try:
+    # --- 引擎与质量（测试用小值；正式值由模块 2 的 A/B 决定）---
+    try_set(r, "engine", "CYCLES")
+    sc.cycles.samples = 16
+    sc.cycles.use_denoising = False
+    r.resolution_x, r.resolution_y = 160, 120
+    r.resolution_percentage = 100
 
-# --- 灯光组：集合用 .add（没有 .new）；组名写在物体上，不是灯数据 ---
-vl.lightgroups.add(name="Key")
-vl.lightgroups.add(name="Rim")
-for obj in sc.objects:
-    if obj.type == "LIGHT":
-        obj.lightgroup = "Key"     # 按你的灯光分组赋值；实测 obj.lightgroup 可写
-# 渲染后 Render Layers 节点会出现 Combined_Key / Combined_Rim 输出
+    # --- 灯光组：集合用 .add（没有 .new）；组名写在物体上，不是灯数据 ---
+    vl.lightgroups.add(name="Key")
+    vl.lightgroups.add(name="Rim")
+    for obj in sc.objects:
+        if obj.type == "LIGHT":
+            obj.lightgroup = "Key"     # 按你的灯光分组赋值；实测 obj.lightgroup 可写
+    # 渲染后 Render Layers 节点会出现 Combined_Key / Combined_Rim 输出
 
-# --- 通道：只开后期真正需要的 ---
-for p in ("use_pass_cryptomatte_object", "use_pass_cryptomatte_material",
-          "use_pass_mist", "use_pass_normal", "use_pass_z"):
-    try_set(vl, p, True)
-if sc.world:                        # Mist 范围：5.x 是 start+depth，没有 end
-    try_set(sc.world.mist_settings, "start", 0.1)
-    try_set(sc.world.mist_settings, "depth", 20.0)
+    # --- 通道：只开后期真正需要的 ---
+    for p in PASS_FLAGS:
+        try_set(vl, p, True)
+    if sc.world:                        # Mist 范围：5.x 是 start+depth，没有 end
+        try_set(sc.world.mist_settings, "start", 0.1)
+        try_set(sc.world.mist_settings, "depth", 20.0)
 
-# --- 场景主输出：MultiLayer 可能赋不上（实测无界面下失败），失败就退 PNG ---
-isi = sc.render.image_settings
-if not try_set(isi, "file_format", "OPEN_EXR_MULTILAYER"):
-    try_set(isi, "file_format", "PNG")
-sc.render.filepath = OUT + "/"      # 目录式路径；File Output 的输出目录跟随这里
+    # --- 场景主输出：MultiLayer 可能赋不上（实测无界面下失败），失败就退 PNG ---
+    isi = r.image_settings
+    if not try_set(isi, "file_format", "OPEN_EXR_MULTILAYER"):
+        try_set(isi, "file_format", "PNG")
+    r.filepath = OUT + "/"      # 目录式路径；File Output 的输出目录跟随这里
 
-# --- 合成器侧车：5.x 入口 ---
-tree = bpy.data.node_groups.new("Preflight", "CompositorNodeTree")
-sc.compositing_node_group = tree
-sc.render.use_compositing = True
-rl = tree.nodes.new("CompositorNodeRLayers")
-of = tree.nodes.new("CompositorNodeOutputFile")
-try_set(of.format, "file_format", "OPEN_EXR_MULTILAYER")   # 节点级可写（实测）
-try_set(of.format, "exr_codec", "DWAA")                    # 动画必开压缩
-of.name = "Passes"
-of.file_name = "passes_{node_name}"   # 文件名模板，不是路径！绝对路径会被拼到场景路径后报错
-SOCK_MAP = {"VALUE": "FLOAT"}         # RL 标量插槽 .type='VALUE'，输出项枚举要 'FLOAT'
-for s in rl.outputs:
-    if not s.enabled:
-        continue
-    of.file_output_items.new(SOCK_MAP.get(s.type, s.type), name=s.name)  # 两个参数都必填
-    tree.links.new(s, of.inputs[s.name])
+    # --- 合成器侧车：5.x 入口 ---
+    tree = bpy.data.node_groups.new("Preflight", "CompositorNodeTree")
+    sc.compositing_node_group = tree
+    r.use_compositing = True
+    rl = tree.nodes.new("CompositorNodeRLayers")
+    of = tree.nodes.new("CompositorNodeOutputFile")
+    try_set(of.format, "file_format", "OPEN_EXR_MULTILAYER")   # 节点级可写（实测）
+    try_set(of.format, "exr_codec", "DWAA")                    # 动画必开压缩
+    of.name = "Passes"
+    of.file_name = "passes_{node_name}"   # 文件名模板，不是路径！绝对路径会被拼到场景路径后报错
+    SOCK_MAP = {"VALUE": "FLOAT"}         # RL 标量插槽 .type='VALUE'，输出项枚举要 'FLOAT'
+    for s in rl.outputs:
+        if not s.enabled:
+            continue
+        of.file_output_items.new(SOCK_MAP.get(s.type, s.type), name=s.name)  # 两个参数都必填
+        tree.links.new(s, of.inputs[s.name])
 
-bpy.ops.render.render(write_still=True)
-
-# --- 恢复 ---
-sc.render.use_compositing = False
-sc.compositing_node_group = None
-bpy.data.node_groups.remove(tree)
-try_set(sc.render, "engine", orig_engine)
+    bpy.ops.render.render(write_still=True)
+finally:
+    # --- 恢复：异常路径也回滚，并回读确认 ---
+    try_set(r, "engine", orig["engine"])
+    r.use_compositing = orig["use_comp"]
+    if hasattr(sc, "compositing_node_group"):
+        sc.compositing_node_group = orig["group"]
+    if tree is not None:
+        bpy.data.node_groups.remove(tree)
+    for p, v in orig["passes"].items():
+        try_set(vl, p, v)
+    for g in list(vl.lightgroups):
+        if g.name not in orig["lightgroups"]:
+            try:
+                vl.lightgroups.remove(g)
+            except Exception as e:
+                print("RESTORE_FAIL lightgroup", g.name, repr(e))
+    for name, lg in orig["obj_lg"].items():
+        obj = sc.objects.get(name)
+        if obj:
+            obj.lightgroup = lg
+    if orig["mist"] and sc.world:
+        sc.world.mist_settings.start, sc.world.mist_settings.depth = orig["mist"]
+    r.resolution_x, r.resolution_y, r.resolution_percentage = orig["res"]
+    sc.cycles.samples, sc.cycles.use_denoising = orig["samples"], orig["denoise"]
+    try_set(r.image_settings, "file_format", orig["file_format"])
+    r.filepath = orig["filepath"]
+    print("RESTORED", r.engine == orig["engine"], r.filepath == orig["filepath"],
+          [g.name for g in vl.lightgroups] == orig["lightgroups"],
+          all(getattr(vl, p) == v for p, v in orig["passes"].items()))
 print("DONE")
 ```
 
@@ -286,31 +364,52 @@ for info in read_exr_parts(OUT + "/passes_Passes.exr"):
 
 核对清单：part 数与链接的输出数一致；通道名/位深（HALF/FLOAT）符合预期；压缩生效；Cryptomatte 有 manifest；dataWindow 等于目标分辨率。动画容量 = 实测单帧大小 × 帧数 + 临时文件余量（案例 4c：720 帧只留 Cabin/Road/Mist 仍 39.5GB，来源数字未复现）。
 
-## 5. 合成：可绕过、可回退 ✅（入口与恢复）/ ◇（效果节点）
+## 5. 合成：可绕过、可回退 ✅（入口、组输出、效果节点与恢复）
 
 ```python
 sc = bpy.context.scene
 orig_group = getattr(sc, "compositing_node_group", None)   # 5.x；⚠️ 4.x 是 sc.node_tree + use_nodes
 orig_use_comp = sc.render.use_compositing
+orig_path = sc.render.filepath
 
-tree = bpy.data.node_groups.new("PreflightGrade", "CompositorNodeTree")
-sc.compositing_node_group = tree
-sc.render.use_compositing = True
-rl = tree.nodes.new("CompositorNodeRLayers")
-comp = tree.nodes.new("CompositorNodeComposite")
-# ◇ 效果节点示例（未本机执行；节点类型/属性以当前版本内省为准）：
-# glare = tree.nodes.new("CompositorNodeGlare")
-# tree.links.new(rl.outputs["Image"], glare.inputs["Image"])
-# tree.links.new(glare.outputs["Image"], comp.inputs["Image"])
-tree.links.new(rl.outputs["Image"], comp.inputs["Image"])   # 旁路：先直连，保证可绕过
+tree = None
+try:
+    tree = bpy.data.node_groups.new("PreflightGrade", "CompositorNodeTree")
+    # 5.x 没有 CompositorNodeComposite：组输出 = interface 声明 + NodeGroupOutput
+    tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    sc.compositing_node_group = tree
+    sc.render.use_compositing = True
+    rl = tree.nodes.new("CompositorNodeRLayers")
+    go = tree.nodes.new("NodeGroupOutput")
+    tree.links.new(rl.outputs["Image"], go.inputs["Image"])   # 旁路：先直连，保证可绕过
 
-bpy.ops.render.render(write_still=True)
+    sc.render.filepath = OUT + "/bypass.png"
+    bpy.ops.render.render(write_still=True)
 
-# 恢复原状（实测成功）
-sc.compositing_node_group = orig_group
-sc.render.use_compositing = orig_use_comp
-bpy.data.node_groups.remove(tree)
+    # 效果节点独立插入，随时可摘掉回到旁路（实测 Exposure 改变了输出哈希）
+    exp = tree.nodes.new("CompositorNodeExposure")
+    exp.inputs["Exposure"].default_value = 2.0        # 5.x 参数在输入插槽上，不是节点属性
+    for l in list(tree.links):
+        if l.to_node == go:
+            tree.links.remove(l)
+    tree.links.new(rl.outputs["Image"], exp.inputs["Image"])
+    tree.links.new(exp.outputs["Image"], go.inputs["Image"])
+    sc.render.filepath = OUT + "/graded.png"          # 候选另存，不覆盖旁路图
+    bpy.ops.render.render(write_still=True)
+
+    # 辉光同理（实测可跑）：CompositorNodeGlare 的 Strength/Threshold/Size 都是输入插槽
+    # gl = tree.nodes.new("CompositorNodeGlare")
+    # gl.inputs["Strength"].default_value = 1.0
+finally:
+    # 恢复原状（实测成功；异常路径也恢复）
+    sc.compositing_node_group = orig_group
+    sc.render.use_compositing = orig_use_comp
+    sc.render.filepath = orig_path
+    if tree is not None:
+        bpy.data.node_groups.remove(tree)
 ```
+
+实测（5.2.5）：`CompositorNodeComposite` 报 `RuntimeError: Error: Node type CompositorNodeComposite undefined`，必须改用 `tree.interface.new_socket(..., in_out="OUTPUT", socket_type="NodeSocketColor")` + `NodeGroupOutput`。旁路图、加 Exposure 的候选图、再加 Glare 的候选图三者哈希互不相同，证明效果真的进了输出而不是只建了节点。`CompositorNodeGlare` 的 `glare_type`/`quality`/`threshold`/`size` 属性在 5.2.5 全部不存在（`hasattr` 均为 False），参数改在输入插槽上设置。⚠️ 4.x 才有 `CompositorNodeComposite`。
 
 原则：保留原始 Render Layers 直连作为旁路；调光/调色/辉光/雾效拆成独立可检查节点；每个 Output File 用唯一 `file_name` 模板（5.x 目录跟随场景输出路径，⚠️ 4.x 可用 `base_path` 独立目录）；渲染后清点旁产物。动画避免单帧随机值，连续帧检查后才能标「已视觉检查」。
 
@@ -330,6 +429,13 @@ bpy.data.node_groups.remove(tree)
 | EXR multipart 误判 | 标志位是 `0x1000`；用 `0x10` 或单部分解析会误报只有 Image 层 | 用上面的 multipart 解析器 |
 | 引擎子类内省崩 | `RenderEngine.__subclasses__()` 含 HydraRenderEngine，无 `bl_idname` | `getattr(e, "bl_idname", e.__name__)` |
 | 退出码不可靠 | 输出完整含 DONE 但 exit 1（瞬时） | 以完成标记+实际文件为准 |
+| 逐帧覆盖同一文件 | 连渲 3 帧后目录里 0 个帧文件，且 `denoise_True.png` 哈希被改写（只剩最后一帧） | 每帧 `frame_%04d` 唯一名 + 独立目录；渲完断言文件数 == 帧数 |
+| `write_still` 不替换 `####` | 落盘文件名字面量 `frame_####.png`；`animation=True` 才自动补帧号 | Python 侧格式化帧号，或整段交给 `animation=True` |
+| 中途异常留下改过的设置 | 未包 `try/finally` 时 `use_denoising`/`filepath` 泄漏到下一片段，污染后续对照 | 全部临时改动进 `try/finally`，恢复后回读 |
+| 灯光组/通道开关是持久改动 | 只恢复引擎和合成会留下 Key/Rim 组和已开通道 | 先存组名单与开关值，`finally` 里 `lightgroups.remove` + 逐项还原 |
+| `CompositorNodeComposite` 没了 | `RuntimeError: Error: Node type CompositorNodeComposite undefined`（5.2.5） | `tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")` + `NodeGroupOutput` |
+| 效果参数从属性搬到插槽 | `CompositorNodeGlare` 的 `glare_type`/`quality`/`threshold`/`size` 全部 `hasattr=False` | 改设 `gl.inputs["Strength"/"Threshold"/"Size"].default_value` |
+| 目录式 filepath 的旁产物 | 场景输出设为目录后额外落一张 `Untitled.png` | 渲染后清点目录，把旁产物与交付物分开，别混进 manifest |
 
 ## 运行方式
 
